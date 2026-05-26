@@ -126,15 +126,41 @@ class WNetwork {
     _updateLedState();
   }
 
-  void onGotIP() {
-    _wlog->notice(F("Station connected, IP: %s Host Name is '%s'"), this->getDeviceIp().toString().c_str(), _hostname);
-    // Connect, if webThing supported and Wifi is connected as client
-    if ((_supportsWebServer) && (isWifiConnected())) {
-      this->startWebServer();
+
+  
+void onGotIP() {
+  _wlog->notice(F("Station connected, IP: %s Host Name is '%s'"),
+                WiFi.localIP().toString().c_str(), _hostname);
+
+  _wifiConnectTrys = 0;
+
+  // ✅ SOLO CONFIG: se ero in AP di configurazione, chiudo tutto appena la STA è connessa
+  if (isSoftAP()) {
+    _wlog->notice(F("STA connected -> stopping configuration AP/WebServer"));
+
+    // Stop DNS captive portal
+    if (_dnsApServer != nullptr) {
+      _dnsApServer->stop();
+      delete _dnsApServer;
+      _dnsApServer = nullptr;
     }
-    _wifiConnectTrys = 0;
-    _notify(false);
+
+    // Stop web server (config only)
+    if (_webServer != nullptr) {
+      delay(50);
+      _webServer->end();
+      delete _webServer;
+      _webServer = nullptr;
+    }
+
+    // Spegni AP e torna a solo STA
+    WiFi.softAPdisconnect(true);
+    WiFi.mode(WIFI_STA);
   }
+
+  _notify(false);
+}
+
 
   void onDisconnected() {
     if (!isSoftAP()) {
@@ -165,13 +191,14 @@ class WNetwork {
           String apSsid = this->apSsid();
           _wlog->notice(F("Start AccessPoint for configuration. SSID '%s'; password '%s'"), apSsid.c_str(), this->apPassword().c_str());
           _dnsApServer = new DNSServer();
-          WiFi.setAutoReconnect(false);
+          // ✅ AP+STA: tengo AP per config ma continuo a tentare STA
+          WiFi.mode(WIFI_AP_STA);
+          WiFi.setAutoReconnect(true);
           WiFi.softAP(apSsid.c_str(), this->apPassword().c_str());
           _dnsApServer->setErrorReplyCode(DNSReplyCode::NoError);
           _dnsApServer->start(53, "*", WiFi.softAPIP());          
           this->startWebServer();
-        } else if ((_wifiConnectTrys < WIFI_RECONNECTION_TRYS) &&
-                   ((_lastWifiConnect == 0) ||
+        } else if (((_lastWifiConnect == 0) ||
                     (now - _lastWifiConnect > WIFI_RECONNECTION))) {
           _wifiConnectTrys++;
           _wlog->notice("Connecting to '%s': %d. try", getSsid(), _wifiConnectTrys);
@@ -205,6 +232,30 @@ class WNetwork {
     } else {
       if (isSoftAP()) {
         _dnsApServer->processNextRequest();
+        
+        // ✅ Retry STA infinito anche durante AP/config (ogni 50s)
+        if (WiFi.status() != WL_CONNECTED &&
+            _settings->existsNetworkSettings() &&
+            !_settings->forceNetworkAccessPoint() &&
+            strcmp(getSsid(), "") != 0 &&
+            ((_lastWifiConnect == 0) || (now - _lastWifiConnect > WIFI_RECONNECTION))) {
+
+          _wifiConnectTrys++; // solo per log
+          _wlog->notice("AP active, retry STA to '%s' (try %d)", getSsid(), _wifiConnectTrys);
+
+      #ifdef ESP8266
+          WiFi.hostname(_hostname);
+          WiFi.mode(WIFI_AP_STA);
+      #elif ESP32
+          // ⚠️ IMPORTANT: non usare WIFI_MODE_NULL qui, altrimenti spegni anche l'AP
+          WiFi.setHostname(_hostname);
+          WiFi.mode(WIFI_AP_STA);
+      #endif
+
+          WiFi.begin(getSsid(), getPassword());
+          _lastWifiConnect = now;
+        }
+
       }
       // webServer->handleClient();
       result = ((!isSoftAP()) && (!isUpdateRunning()));
